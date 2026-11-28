@@ -349,16 +349,39 @@ def face_to_vertices_dup(faces, fdata, verts):
 # Bone data builder
 # ============================================================================
 
+def object_bone_space(arm_matrix):
+    """Split an armature object's world matrix into its rigid part and a uniform scale.
+
+    K2 bones carry no scale, so the object's scale is folded into bone translations instead.
+    """
+    loc, rot, scale = arm_matrix.decompose()
+    uniform = (scale.x + scale.y + scale.z) / 3
+    if max(abs(c - uniform) for c in scale) > 1e-4 * max(1.0, abs(uniform)):
+        log(f"WARNING: non-uniform armature scale {tuple(scale)} - using the average {uniform:.4f}")
+    return Matrix.LocRotScale(loc, rot, None), uniform
+
+
+def _scaled_translation(matrix, scale):
+    result = matrix.copy()
+    result.translation = result.translation * scale
+    return result
+
+
 def create_bone_data(armature, arm_matrix, transform, flatten_hierarchy=False):
-    """Build bone chunk data. If flatten_hierarchy is True, all bones parent to root."""
+    """Build bone chunk data. If flatten_hierarchy is True, all bones parent to root.
+
+    With transform, bones are placed in world space like the exported meshes:
+    object rigid transform @ rest matrix (translation scaled by the object's scale).
+    """
     bones = sorted(armature.bones.values(), key=bone_depth)
     bone_names = [bone.name for bone in bones]
+    rigid, scale = object_bone_space(arm_matrix) if transform else (None, 1.0)
 
     bonedata = BytesIO()
     for bone in bones:
         base = bone.matrix_local.copy()
         if transform:
-            base = base @ arm_matrix
+            base = rigid @ _scaled_translation(base, scale)
         base_inv = base.copy()
         base_inv.invert()
 
@@ -609,10 +632,11 @@ def _export_companion_files(mesh_objs, export_dir, model_filename, write_materia
     materials = _collect_export_materials(mesh_objs)
     material_names = {}
     for index, mat in enumerate(materials):
+        if not write_materials:
+            # No companion files: keep the real material names in the model.
+            continue
         stem = _material_export_name(index)
         material_names[mat.name_full] = stem
-        if not write_materials:
-            continue
         textures = {}
         for tex_type, path in _resolve_material_textures(mat).items():
             tex_basename = os.path.basename(path).replace("\\", "/")
@@ -627,6 +651,38 @@ def _export_companion_files(mesh_objs, export_dir, model_filename, write_materia
         _write_model_def_file(os.path.join(export_dir, f"{model_stem}.mdf"), model_filename)
 
     return material_names
+
+
+def _split_by_material(bm, obj):
+    """Return [(bmesh, material)], one per material slot used by the faces.
+
+    A K2 mesh has a single material, so meshes using several slots are split.
+    """
+    materials = obj.data.materials
+    used = sorted({f.material_index for f in bm.faces})
+    if len(used) <= 1:
+        index = used[0] if used else 0
+        return [(bm, materials[index] if index < len(materials) else None)]
+    parts = []
+    for index in used:
+        part = bm.copy()
+        bmesh.ops.delete(part, geom=[f for f in part.faces if f.material_index != index], context='FACES')
+        bmesh.ops.delete(part, geom=[v for v in part.verts if not v.link_faces], context='VERTS')
+        parts.append((part, materials[index] if index < len(materials) else None))
+    bm.free()
+    return parts
+
+
+def _armatures_of(objects):
+    """Armature data used by the given objects (selected rigs and Armature modifiers)."""
+    result = []
+    for obj in objects:
+        rigs = [obj] if obj.type == 'ARMATURE' else [
+            m.object for m in getattr(obj, 'modifiers', []) if m.type == 'ARMATURE' and m.object]
+        for rig in rigs:
+            if rig.data not in result:
+                result.append(rig.data)
+    return result
 
 
 # ============================================================================
@@ -686,6 +742,14 @@ def export_k2_mesh(filename, opts=None):
     armature = None
     arm_matrix = None
 
+    # Evaluated (modifier-applied) meshes must be read in the bind pose, whatever frame is shown.
+    rest_rigs = _armatures_of(bpy.context.selected_objects) if opts.apply_modifiers else []
+    previous_positions = [(rig, rig.pose_position) for rig in rest_rigs]
+    for rig in rest_rigs:
+        rig.pose_position = 'REST'
+    if rest_rigs:
+        bpy.context.view_layer.update()
+
     for obj in bpy.context.selected_objects:
         if obj.type == 'MESH':
             mesh_type = _get_mesh_type(obj)
@@ -717,11 +781,18 @@ def export_k2_mesh(filename, opts=None):
                 bm.from_mesh(me)
                 bmesh.ops.triangulate(bm, faces=list(_get_bmesh_faces(bm)))
                 bm.transform(matrix)
-                meshes.append((obj, bm, mesh_type))
+                parts = _split_by_material(bm, obj) if mesh_type == 'NORMAL' else [(bm, None)]
+                for part, material in parts:
+                    meshes.append((obj, part, mesh_type, material, len(parts) > 1))
                 mesh_objs.append(obj)
         elif obj.type == 'ARMATURE':
             armature = obj.data
             arm_matrix = obj.matrix_world
+
+    for rig, position in previous_positions:
+        rig.pose_position = position
+    if previous_positions:
+        bpy.context.view_layer.update()
 
     use_armature = armature and not opts.force_static
     bone_names = []
@@ -734,7 +805,7 @@ def export_k2_mesh(filename, opts=None):
         prev_pose_position = armature.pose_position
         armature.pose_position = 'POSE'
         bone_names, bonedata = create_bone_data(
-            armature, arm_matrix, opts.apply_modifiers,
+            armature, arm_matrix, True,
             flatten_hierarchy=opts.remove_hierarchy,
         )
         if prev_pose_position != 'POSE':
@@ -743,10 +814,10 @@ def export_k2_mesh(filename, opts=None):
     if not meshes:
         log("WARNING: No mesh objects found in scene - exported model will contain only bones")
     else:
-        log(f"Exporting {len(meshes)} mesh(es): {[obj.name for obj, _, _ in meshes]}")
+        log(f"Exporting {len(meshes)} mesh(es): {[obj.name for obj, *_ in meshes]}")
 
-    num_normal_meshes = sum(1 for _, _, mt in meshes if mt == 'NORMAL')
-    num_surfs = sum(1 for _, _, mt in meshes if mt == 'COLLISION')
+    num_normal_meshes = sum(1 for _, _, mt, *_ in meshes if mt == 'NORMAL')
+    num_surfs = sum(1 for _, _, mt, *_ in meshes if mt == 'COLLISION')
     num_sprites = len(sprites)
 
     # Build header
@@ -756,7 +827,7 @@ def export_k2_mesh(filename, opts=None):
     headdata.write(struct.pack("<i", num_sprites))  # sprites
     headdata.write(struct.pack("<i", num_surfs))
     headdata.write(struct.pack("<i", len(armature.bones) if use_armature else 0))
-    all_bm = [bm for _, bm, _ in meshes]
+    all_bm = [bm for _, bm, *_ in meshes]
     headdata.write(struct.pack("<6f", *generate_bbox(all_bm)))
 
     export_dir = os.path.dirname(filename)
@@ -779,7 +850,7 @@ def export_k2_mesh(filename, opts=None):
             write_block(file, 'bone', bonedata)
 
         meshindex = 0
-        for obj, mesh, mesh_type in meshes:
+        for obj, mesh, mesh_type, mesh_material, was_split in meshes:
             if not opts.export_geometry and mesh_type == 'NORMAL':
                 meshindex += 1
                 continue
@@ -854,12 +925,12 @@ def export_k2_mesh(filename, opts=None):
 
             colr = face_to_vertices(faces, fcolr, vert) if has_color else None
 
-            if obj.data.materials:
-                mat = obj.data.materials[0]
-                mat_stub = material_names.get(mat.name_full)
-                mat_name = (mat_stub or mat.name).encode('utf8')
+            if mesh_material is not None:
+                mat_stub = material_names.get(mesh_material.name_full)
+                mat_name = (mat_stub or mesh_material.name).encode('utf8')
             else:
                 mat_name = obj.name.encode('utf8')
+            mesh_name = f'{obj.name}.{mesh_material.name}' if was_split else obj.name
 
             bone_indices_map = {group.index: bone_names.index(group.name)
                                 for group in obj.vertex_groups if group.name in bone_names}
@@ -874,7 +945,7 @@ def export_k2_mesh(filename, opts=None):
             mesh_mode = 1 if bone_link < 0 and any(weights) else 2
 
             write_block(file, 'mesh', create_mesh_data(
-                mesh, vert, meshindex, obj.name.encode('utf8'), mat_name,
+                mesh, vert, meshindex, mesh_name.encode('utf8'), mat_name,
                 bone_link=bone_link, mode=mesh_mode))
             write_block(file, 'vrts', create_vrts_data(vert, meshindex))
 
@@ -1047,7 +1118,8 @@ def export_k2_clip(filename, opts=None, frame_start=None, frame_end=None):
 
     vlog('Baking animation...')
 
-    world_mat = arm_ob.matrix_world if opts.apply_modifiers else Matrix.Identity(4)
+    # Match create_bone_data: roots get the object's rigid transform, all translations its scale.
+    rigid, object_scale = object_bone_space(arm_ob.matrix_world)
     scene = bpy.context.scene
     pose = arm_ob.pose
 
@@ -1056,9 +1128,9 @@ def export_k2_clip(filename, opts=None, frame_start=None, frame_end=None):
         for bone in pose.bones:
             matrix = bone.matrix
             if bone.parent:
-                matrix = bone.parent.matrix.inverted() @ matrix
-            if opts.apply_modifiers:
-                matrix = world_mat @ matrix
+                matrix = _scaled_translation(bone.parent.matrix.inverted() @ matrix, object_scale)
+            else:
+                matrix = rigid @ _scaled_translation(matrix, object_scale)
 
             if bone.name not in motions:
                 motions[bone.name] = [[] for _ in range(MKEY_COUNT)]
