@@ -415,7 +415,7 @@ def _build_mesh_object(scn, meshname, materialname, verts, faces, texc, flipuv,
 
     if is_surf:
         obj.display_type = 'WIRE'
-    else:
+    elif rig is not None:
         # Reuse vertex groups by name: the bone-link group and the skin
         # weight groups can refer to the same bone, and calling
         # `vertex_groups.new()` twice with the same name produces a stray
@@ -431,7 +431,7 @@ def _build_mesh_object(scn, meshname, materialname, verts, faces, texc, flipuv,
                 groups[name] = grp
             return grp
 
-        if bone_link >= 0 and bone_link < len(bone_names):
+        if not vgroups and 0 <= bone_link < len(bone_names):
             grp = _get_group(bone_names[bone_link])
             grp.add(list(range(len(msh.vertices))), 1.0, 'REPLACE')
         for name, vg in vgroups.items():
@@ -496,35 +496,39 @@ def create_blender_mesh(filename, objname, flipuv, tex_flags=None):
 
             scn = bpy.context.scene
 
-            # --- Read bones ---
+            # Static exports can start with a mesh instead of a bone chunk.
+            rig = None
+            bone_names = []
             try:
                 honchunk = chunk.Chunk(file, bigendian=False, align=False)
+                if num_bones:
+                    if honchunk.getname() != b'bone':
+                        err('Missing bone chunk')
+                        return None, None
+
+                    armature_data = bpy.data.armatures.new(f'{objname}_Armature')
+                    armature_data.display_type = 'STICK'
+                    armature_data.show_names = True
+                    rig = bpy.data.objects.new(f'{objname}_Rig', armature_data)
+                    scn.collection.objects.link(rig)
+                    bpy.context.view_layer.objects.active = rig
+                    rig.select_set(True)
+
+                    bpy.ops.object.mode_set(mode='EDIT')
+                    _, bone_names, _ = _read_bones(honchunk, num_bones, version, armature_data)
+                    bpy.ops.object.mode_set(mode='OBJECT')
+
+                    rig.show_in_front = True
+                    bpy.context.view_layer.update()
+                    log(f"Created armature with {len(bone_names)} bones")
+                    honchunk = chunk.Chunk(file, bigendian=False, align=False)
+                elif honchunk.getname() == b'bone':
+                    honchunk.skip()
+                    honchunk = chunk.Chunk(file, bigendian=False, align=False)
             except EOFError:
-                err('Error reading bone chunk')
-                return None, None
-
-            armature_data = bpy.data.armatures.new(f'{objname}_Armature')
-            armature_data.display_type = 'STICK'
-            armature_data.show_names = True
-            rig = bpy.data.objects.new(f'{objname}_Rig', armature_data)
-            scn.collection.objects.link(rig)
-            bpy.context.view_layer.objects.active = rig
-            rig.select_set(True)
-
-            bpy.ops.object.mode_set(mode='EDIT')
-            _, bone_names, _ = _read_bones(honchunk, num_bones, version, armature_data)
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-            rig.show_in_front = True
-            bpy.context.view_layer.update()
-            log(f"Created armature with {len(bone_names)} bones")
-
-            # --- Read meshes / surfs ---
-            try:
-                honchunk = chunk.Chunk(file, bigendian=False, align=False)
-            except EOFError:
-                err('Error reading mesh chunk')
-                return None, rig
+                if num_bones and rig is None:
+                    err('Missing bone chunk')
+                honchunk = None
 
             obj = None
             mesh_count = 0
@@ -563,7 +567,7 @@ def create_blender_mesh(filename, objname, flipuv, tex_flags=None):
                         if hasattr(obj, 'k2_mesh_settings'):
                             obj.k2_mesh_settings.mesh_type = sprite_type
 
-                    elif mode != 1:
+                    elif mode not in (1, 2):
                         # Skip other non-standard mesh modes
                         while True:
                             try:

@@ -861,48 +861,27 @@ def export_k2_mesh(filename, opts=None):
             else:
                 mat_name = obj.name.encode('utf8')
 
-            # Determine mesh mode and bone link
-            # Check if mesh has blended weights (multiple bones per vertex)
-            has_blended_weights = False
-            if flnk1:
-                for influences in flnk1:
-                    if len(influences) > 1:
-                        has_blended_weights = True
-                        break
+            bone_indices_map = {group.index: bone_names.index(group.name)
+                                for group in obj.vertex_groups if group.name in bone_names}
+            weights = [[(group, weight) for group, weight in influences
+                        if group in bone_indices_map and weight > 0] for influences in flnk1]
 
-            # Get bone_link from mesh settings (single bone link)
+            # The rigid form requires the same full-weight bone on every vertex.
             bone_link = -1
-            mesh_mode = 2  # Default to non-blended (mode 2)
-            if hasattr(obj, 'k2_mesh_settings'):
-                # Check if mesh is linked to a specific bone
-                for group in obj.vertex_groups:
-                    if group.name in bone_names:
-                        bone_link = bone_names.index(group.name)
-                        break
-
-            # Set mode based on weights
-            if has_blended_weights:
-                mesh_mode = 1  # MESH_SKINNED_BLENDED
+            if weights and len(weights[0]) == 1 and weights[0][0][1] == 1.0:
+                if all(influences == weights[0] for influences in weights):
+                    bone_link = bone_indices_map[weights[0][0][0]]
+            mesh_mode = 1 if bone_link < 0 and any(weights) else 2
 
             write_block(file, 'mesh', create_mesh_data(
                 mesh, vert, meshindex, obj.name.encode('utf8'), mat_name,
                 bone_link=bone_link, mode=mesh_mode))
             write_block(file, 'vrts', create_vrts_data(vert, meshindex))
 
-            # Write link data based on mode
-            if use_armature and flnk1:
-                bone_indices_map = {}
-                for group in obj.vertex_groups:
-                    if group.name in bone_names:
-                        bone_indices_map[group.index] = bone_names.index(group.name)
-
-                if has_blended_weights:
-                    # Mode 1: MESH_SKINNED_BLENDED - use lnk1
-                    write_block(file, 'lnk1', create_lnk1_data(flnk1, meshindex, bone_indices_map))
-                elif bone_link >= 0:
-                    # Mode 2: MESH_SKINNED_NONBLENDED with bonelink - use lnk2
-                    lnk2_indices = [bone_link] * len(vert)
-                    write_block(file, 'lnk2', create_lnk2_data(lnk2_indices, meshindex, bone_link))
+            if mesh_mode == 1:
+                write_block(file, 'lnk1', create_lnk1_data(weights, meshindex, bone_indices_map))
+            elif bone_link >= 0:
+                write_block(file, 'lnk2', create_lnk2_data([bone_link] * len(vert), meshindex, bone_link))
 
             if faces:
                 write_block(file, 'face', create_face_data(vert, faces, meshindex))
